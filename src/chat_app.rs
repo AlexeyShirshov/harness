@@ -1,59 +1,25 @@
 use std::io::{stdin, Write};
-use std::time::Duration;
 
+use crate::providers::{from_env, ChatProvider, ProviderError};
 use crate::tools::registry;
 
-use reqwest::blocking::{Client, RequestBuilder, Response};
-use serde_json::Value;
-use serde_json::json;
-
-/// How many times a chat request is attempted before giving up.
-const CHAT_ATTEMPTS: u32 = 7;
+use serde_json::{json, Value};
 
 pub fn run_chat_app() -> Result<(), Box<dyn std::error::Error>> {
-    let http_client = Client::new();
+    let provider = from_env();
 
-    println!("Ollama Local Connection\n");
-    println!("Fetching models from Ollama API (/api/tags)...");
+    println!("Провайдер: {}\n", provider.name());
+    println!("Fetching models from {} API...", provider.name());
 
-    let models = match http_client.get("http://localhost:11434/api/tags").send() {
-        Ok(res) if res.status().is_success() => {
-            let text = res.text().unwrap_or_default();
-            if let Ok(Value::Object(map)) = serde_json::from_str(&text) {
-                if let Some(Value::Array(models_arr)) = map.get("models") {
-                    let vec: Vec<String> = models_arr
-                        .iter()
-                        .filter_map(|m| m.as_object())
-                        .filter_map(|obj| obj.get("name").and_then(|n| n.as_str()))
-                        .map(str::to_string)
-                        .collect();
-                    if !vec.is_empty() {
-                        vec
-                    } else {
-                        default_models()
-                    }
-                } else {
-                    default_models()
-                }
-            } else {
-                default_models()
-            }
-        }
-        _ => default_models(),
+    let models = match provider.list_models() {
+        Ok(models) if !models.is_empty() => models,
+        _ => provider.default_models(),
     };
 
     let idx = show_models(&models)?;
-    run_chat_loop(&http_client, &models, idx)?;
+    run_chat_loop(provider.as_ref(), &models, idx)?;
 
     Ok(())
-}
-
-fn default_models() -> Vec<String> {
-    vec![
-        "qwen2.5-coder:14b-24k".into(),
-        "gpt-oss:20b-48k".into(),
-        "qwen3.5:9b-128k".into(),
-    ]
 }
 
 fn show_models(models: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
@@ -66,7 +32,8 @@ fn show_models(models: &[String]) -> Result<usize, Box<dyn std::error::Error>> {
     std::io::stdout().flush().unwrap();
 
     let mut choice = String::new();
-    stdin().read_line(&mut choice)?;
+    // EOF here is fine: it just selects the first model, like an empty line.
+    let _ = stdin().read_line(&mut choice);
 
     let idx = if choice.trim().is_empty() {
         0
@@ -117,27 +84,6 @@ fn k_tokens(tokens: usize) -> String {
 struct Reply {
     text: String,
     used_tokens: usize,
-}
-
-/// Read `num_ctx` from the model's parameters (`/api/show`).
-/// Returns `None` when the model does not set it explicitly.
-fn fetch_context_limit(client: &Client, model: &str) -> Option<usize> {
-    let resp = client
-        .post("http://localhost:11434/api/show")
-        .json(&json!({ "model": model }))
-        .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-
-    let v: Value = serde_json::from_str(&resp.text().ok()?).ok()?;
-    v.get("parameters")?
-        .as_str()?
-        .lines()
-        .find(|line| line.trim_start().starts_with("num_ctx"))
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|n| n.parse().ok())
 }
 
 fn print_prompt(used_tokens: usize, ctx_limit: Option<usize>) {
@@ -256,57 +202,6 @@ enum Compact {
     Failed(String),
 }
 
-fn post_chat(client: &Client, body: &Value) -> Result<String, ChatError> {
-    let resp = send_with_retry(client.post("http://localhost:11434/api/chat").json(body))
-        .map_err(|e| ChatError::Transport(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(ChatError::Http(resp.status()));
-    }
-    Ok(resp.text().unwrap_or_default())
-}
-
-enum ChatError {
-    Http(reqwest::StatusCode),
-    Transport(String),
-}
-
-impl std::fmt::Display for ChatError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ChatError::Http(status) => write!(f, "API Error: {}", status),
-            ChatError::Transport(e) => write!(f, "{}", e),
-        }
-    }
-}
-
-/// Retry a request on timeout with exponential backoff: 1, 2, 4, 8, ... seconds.
-fn send_with_retry(builder: RequestBuilder) -> Result<Response, reqwest::Error> {
-    let mut delay = Duration::from_secs(1);
-    let mut attempt = 1;
-
-    loop {
-        let Some(request) = builder.try_clone() else {
-            return builder.send();
-        };
-
-        match request.send() {
-            Ok(resp) => return Ok(resp),
-            Err(e) if e.is_timeout() && attempt < CHAT_ATTEMPTS => {
-                eprintln!(
-                    "⏳ таймаут, повтор через {} с (попытка {}/{})",
-                    delay.as_secs(),
-                    attempt + 1,
-                    CHAT_ATTEMPTS
-                );
-                std::thread::sleep(delay);
-                delay *= 2;
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
 fn history_chars(messages: &[Value]) -> usize {
     messages
         .iter()
@@ -317,7 +212,7 @@ fn history_chars(messages: &[Value]) -> usize {
 /// Replace everything before the last user turn with a model-written summary.
 /// The history is left untouched if the summarization request fails.
 fn compact_history(
-    client: &Client,
+    provider: &dyn ChatProvider,
     model: &str,
     messages: &mut Vec<Value>,
     used_tokens: usize,
@@ -347,45 +242,18 @@ fn compact_history(
     let mut request_messages = to_summarize.to_vec();
     request_messages.push(json!({"role": "user", "content": COMPACT_INSTRUCTION}));
 
-    let mut body = json!({
-        "model": model,
-        "messages": request_messages,
-        "stream": false,
-        "think": false,
-        "options": { "temperature": 0.2, "num_predict": 700 },
-    });
-
-    let resp = match post_chat(client, &body) {
-        Ok(text) => text,
-        // Some models reject the `think` flag: retry without it
-        Err(ChatError::Http(_)) => {
-            if let Value::Object(map) = &mut body {
-                map.remove("think");
-            }
-            match post_chat(client, &body) {
-                Ok(text) => text,
-                Err(e) => return Compact::Failed(e.to_string()),
-            }
-        }
+    let resp = match provider.summarize(model, &request_messages) {
+        Ok(r) => r,
         Err(e) => return Compact::Failed(e.to_string()),
     };
 
-    let v: Value = serde_json::from_str(&resp).unwrap_or_default();
-    let summary = v
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let summary = resp.content.unwrap_or_default();
+    let summary = summary.trim().to_string();
     if summary.is_empty() {
         return Compact::Failed("модель вернула пустое резюме".to_string());
     }
 
-    let prompt_tokens = v
-        .get("prompt_eval_count")
-        .and_then(|n| n.as_u64())
-        .unwrap_or(0) as usize;
+    let prompt_tokens = resp.prompt_tokens;
     let before = if used_tokens > 0 {
         used_tokens
     } else {
@@ -417,7 +285,7 @@ fn compact_history(
 }
 
 fn run_chat_loop(
-    client: &Client,
+    provider: &dyn ChatProvider,
     models: &[String],
     start_idx: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -443,7 +311,7 @@ fn run_chat_loop(
     let mut messages: Vec<Value> = vec![json!({"role": "system", "content": SYSTEM_PROMPT})];
 
     let mut model_name = models[start_idx].clone();
-    let mut ctx_limit = fetch_context_limit(client, &model_name);
+    let mut ctx_limit = provider.context_limit(&model_name);
     let mut used_tokens = 0usize;
 
     println!("Введите /help для списка команд.\n");
@@ -452,7 +320,12 @@ fn run_chat_loop(
         print_prompt(used_tokens, ctx_limit);
 
         let mut user_inp = String::new();
-        stdin().read_line(&mut user_inp)?;
+        let bytes_read = stdin().read_line(&mut user_inp)?;
+        if bytes_read == 0 {
+            // EOF: stdin is closed (piped input or Ctrl+Z)
+            println!("\nGood bye!");
+            break;
+        }
         let input = user_inp.trim();
         if input.is_empty() {
             continue;
@@ -493,7 +366,7 @@ fn run_chat_loop(
                             );
                         }
                     }
-                    match compact_history(client, &model_name, &mut messages, used_tokens) {
+                    match compact_history(provider, &model_name, &mut messages, used_tokens) {
                         Compact::Done {
                             before,
                             after,
@@ -517,7 +390,7 @@ fn run_chat_loop(
                 Resolved::Command("model") => match show_models(models) {
                     Ok(idx) => {
                         model_name = models[idx].clone();
-                        ctx_limit = fetch_context_limit(client, &model_name);
+                        ctx_limit = provider.context_limit(&model_name);
                         used_tokens = 0;
                         println!("Счётчик контекста обновится после следующего запроса.");
                     }
@@ -552,7 +425,7 @@ fn run_chat_loop(
 
         messages.push(json!({"role": "user", "content": input}));
 
-        let reply = chat_with_tools(client, &model_name, &mut messages, &tools_json);
+        let reply = chat_with_tools(provider, &model_name, &mut messages, &tools_json);
         println!("{}", reply.text);
         println!("==========");
         if reply.used_tokens > 0 {
@@ -563,7 +436,7 @@ fn run_chat_loop(
 }
 
 fn chat_with_tools(
-    client: &Client,
+    provider: &dyn ChatProvider,
     model: &str,
     messages: &mut Vec<Value>,
     tools_json: &[Value],
@@ -571,22 +444,15 @@ fn chat_with_tools(
     let mut used_tokens = 0usize;
 
     for _ in 0..5 {
-        let body = json!({
-            "model": model,
-            "messages": &messages[..],
-            "tools": tools_json,
-            "stream": false,
-        });
-
-        let resp = match post_chat(client, &body) {
-            Ok(text) => text,
-            Err(ChatError::Http(status)) => {
+        let resp = match provider.chat(model, messages, tools_json) {
+            Ok(r) => r,
+            Err(ProviderError::Http(status)) => {
                 return Reply {
                     text: format!("API Error: {}", status),
                     used_tokens,
                 }
             }
-            Err(ChatError::Transport(e)) => {
+            Err(ProviderError::Transport(e)) => {
                 return Reply {
                     text: format!("🤖 {} MODE (offline): {}", model, e),
                     used_tokens,
@@ -594,66 +460,43 @@ fn chat_with_tools(
             }
         };
 
-        let v: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
-        let prompt_tokens = v
-            .get("prompt_eval_count")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0) as usize;
-        let eval_tokens = v.get("eval_count").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
-        if prompt_tokens > 0 {
-            used_tokens = prompt_tokens + eval_tokens;
+        if resp.used_tokens() > 0 {
+            used_tokens = resp.used_tokens();
         }
 
-        let mut msg = v.get("message").cloned().unwrap_or_default();
+        let mut msg = resp.raw_message.clone();
         if msg.get("role").is_none() {
             msg["role"] = json!("assistant");
         }
 
         // If model requested tool calls, execute them
-        if let Some(calls) = msg.get("tool_calls").and_then(|c| c.as_array()) {
+        if !resp.tool_calls.is_empty() {
             messages.push(msg.clone());
-            for call in calls {
-                let name = call
-                    .get("function")
-                    .and_then(|f| f.get("name"))
-                    .and_then(|n| n.as_str())
-                    .unwrap_or("");
-                let args = call
-                    .get("function")
-                    .and_then(|f| f.get("arguments"))
-                    .cloned()
-                    .unwrap_or(json!({}));
-
-                let result = if let Some(tool) = registry::get_tool(name) {
-                    let input = args.to_string();
-                    match tool.run(&input, "") {
+            for call in &resp.tool_calls {
+                let result = if let Some(tool) = registry::get_tool(&call.name) {
+                    match tool.run(&call.arguments, "") {
                         Ok(r) => r,
                         Err(e) => format!("Error: {}", e),
                     }
                 } else {
-                    format!("Unknown tool: {}", name)
+                    format!("Unknown tool: {}", call.name)
                 };
 
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_name": name,
-                    "content": clamp_tool_output(result),
-                }));
+                messages.push(provider.tool_result_message(call, clamp_tool_output(result)));
             }
             continue;
         }
 
         // Otherwise return the content
-        if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
-            let answer = content.to_string();
-            messages.push(json!({"role": "assistant", "content": answer.clone()}));
+        if let Some(content) = resp.content {
+            messages.push(json!({"role": "assistant", "content": content.clone()}));
             return Reply {
-                text: answer,
+                text: content,
                 used_tokens,
             };
         }
         return Reply {
-            text: resp,
+            text: msg.to_string(),
             used_tokens,
         };
     }
@@ -702,4 +545,3 @@ mod tests {
         assert_eq!(k_tokens(4096), "4K");
     }
 }
-

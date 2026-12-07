@@ -2,6 +2,24 @@
 
 Локальное соединение с локальным сервером Ollama и Rust-приложение для работы с LLM моделями.
 
+## 🧩 Провайдеры
+
+Приложение работает через слой провайдеров (`src/providers/`) и поддерживает два бэкенда:
+
+- **ollama** (по умолчанию) — локальный сервер Ollama;
+- **openai** — любой OpenAI-совместимый API (api.openai.com, vLLM, LM Studio, llama.cpp server, ...).
+
+Провайдер выбирается переменной окружения `PROVIDER` (`ollama` | `openai`). Настройки читаются
+из окружения или файла `.env` (скопируйте `.env.example` в `.env`):
+
+| Переменная | Провайдер | По умолчанию |
+| --- | --- | --- |
+| `PROVIDER` | оба | `ollama` |
+| `OLLAMA_BASE_URL` | ollama | `http://localhost:11434` |
+| `OPENAI_BASE_URL` | openai | `https://api.openai.com/v1` |
+| `OPENAI_API_KEY` | openai | — (без ключа сервер может вернуть 401) |
+| `OPENAI_MODEL` | openai | `gpt-4o-mini` (fallback при недоступности API) |
+
 ## 📋 Требования
 
 1. **Ollama установлен** (https://ollama.ai)
